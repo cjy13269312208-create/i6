@@ -303,7 +303,7 @@ option{color:white;background-color:#222239}
  <canvas id="space" aria-hidden="true"></canvas>
  <canvas id="sculpture" aria-hidden="true"></canvas>
  <canvas id="effects" aria-label="轻触星光，拖动旋转，双指缩放"></canvas>
- <audio id="track" hidden loop playsinline preload="none"></audio>
+ <audio id="track" hidden loop playsinline preload="auto" data-open-play data-label="Behind The Light · Stray Kids" data-recording="./recording.txt"></audio>
  <button id="enter" aria-label="轻触进入"><span>轻触进入</span></button>
  <button id="wish" aria-label="长按星光，点燃烟花" hidden></button>
  <div id="moments"></div>
@@ -366,7 +366,7 @@ option{color:white;background-color:#222239}
      <input id="musicFile" type="file" accept="audio/*,.mp3,.m4a,.aac,.wav,.ogg,.flac" hidden>
      <button id="pickMusic" class="action">本机选歌</button>
     </div>
-    <p class="footnote" id="trackNote">选歌后立即试听，仅在本机保存。下次轻触进入时会播放，导出的专属网页也会带上音乐。</p>
+    <p class="footnote" id="trackNote">默认播放《Behind The Light》。本机选歌后仅在当前浏览器保存，导出的专属网页也会带上音乐。</p>
     <button id="resetMusic" hidden>恢复默认音乐</button>
     <div class="control"><span>画面质量</span><select id="quality" aria-label="画面质量"><option value="auto">自适应</option><option value="lite">轻量</option><option value="fine">精细</option></select></div>
     <div class="control"><span>画面动态</span><button class="action" id="freeze">暂停自动旋转</button></div>
@@ -1189,7 +1189,7 @@ window.Sculpture=Sculpture
 })(window);
 </script>
 <script>
-/* The saved song belongs to this browser and this edition. No upload or CDN. */
+/* First-party soundtrack with an optional device-only local override. */
 (function(){
 'use strict'
 const $=id=>document.getElementById(id)
@@ -1237,12 +1237,98 @@ function readSong(file){
   reader.readAsDataURL(file.slice(0,file.size,type))
  })
 }
+// GitHub Pages serves the original MPEG frames as line-wrapped base64.
+// Decode complete quartets from each network chunk, so a slow connection
+// can start the intro before the whole track has arrived.
+function streamSong(el,url,failed){
+ const canStream=window.MediaSource&&MediaSource.isTypeSupported('audio/mpeg')
+ const source=canStream?new MediaSource():null,parts=[],queue=[]
+ const object=source?URL.createObjectURL(source):''
+ let buffer=null,closed=false,done=false,streaming=!!source,pending=''
+ function stopStream(){
+  if(!streaming)return
+  streaming=false;queue.length=0
+  if(!closed)failed()
+ }
+ function pump(){
+  if(!streaming||!buffer||buffer.updating||source.readyState!=='open')return
+  try{
+   if(queue.length)buffer.appendBuffer(queue.shift())
+   else if(done)source.endOfStream()
+  }catch{stopStream()}
+ }
+ if(source){
+  source.addEventListener('sourceopen',()=>{
+   if(buffer||closed)return
+   try{
+    buffer=source.addSourceBuffer('audio/mpeg')
+    buffer.addEventListener('updateend',pump)
+    buffer.addEventListener('error',stopStream)
+    pump()
+   }catch{stopStream()}
+  })
+  el.src=object
+ }
+ function add(text,last=false){
+  const clean=text.replace(/\s/g,'')
+  parts.push(clean)
+  if(!streaming||closed)return
+  pending+=clean
+  if(!last&&pending.length<12288)return
+  const n=pending.length-pending.length%4
+  if(!n)return
+  const chunk=atob(pending.slice(0,n)),bytes=new Uint8Array(chunk.length)
+  for(let i=0;i<chunk.length;i++)bytes[i]=chunk.charCodeAt(i)
+  pending=pending.slice(n);queue.push(bytes);pump()
+ }
+ const complete=(async()=>{
+  const response=await fetch(url)
+  if(!response.ok)throw new Error('Track unavailable')
+  if(response.body&&response.body.getReader&&window.TextDecoder){
+   const stream=response.body.getReader(),decoder=new TextDecoder()
+   for(;;){
+    const result=await stream.read()
+    if(result.done)break
+    add(decoder.decode(result.value,{stream:true}))
+   }
+   add(decoder.decode(),true)
+  }else add(await response.text(),true)
+  const encoded=parts.join('')
+  if(encoded.length!==5761708)throw new Error('Incomplete track')
+  done=true;pump()
+  const data='data:audio/mpeg;base64,'+encoded
+  if(!source&&!closed)el.src=data
+  return data
+ })()
+ return {complete,streaming:!!source,close(){
+  closed=true;streaming=false;queue.length=0
+  if(object)URL.revokeObjectURL(object)
+ }}
+}
 window.attachSoundtrack=function(D,key){
  const button=$('sound'),track=$('track'),pick=$('pickMusic'),file=$('musicFile'),reset=$('resetMusic')
  const label=$('trackName'),note=$('trackNote'),hint=note.textContent
  const pristine=track.outerHTML,original=track.getAttribute('src'),name=track.dataset.label||'内置钢琴曲'
+ const openPlay=track.hasAttribute('data-open-play'),packed=track.dataset.recording
+ let feed=null
  let custom=null,started=false,wanted=false,interrupted=false,revision=0,seq=0,fade=0
- const hasSong=()=>!!(custom||original)
+ const hasSong=()=>!!(custom||original||packed)
+ function clearFeed(){if(feed)feed.close();feed=null}
+ function recording(){
+  if(feed)return feed
+  const live=streamSong(track,packed,()=>live.complete.then(data=>{
+   if(live!==feed||custom)return
+   track.src=data
+   if(wanted)start(!started)
+  }).catch(()=>{}))
+  feed=live
+  live.complete.catch(()=>{
+   if(feed!==live)return
+   clearFeed();stop()
+   if(started)D.message('歌曲加载中断，轻点右上角音波重新加载',3800)
+  })
+  return live
+ }
  function labelSong(){
   label.textContent=label.title=custom?custom.name:name
   reset.hidden=!custom
@@ -1260,7 +1346,7 @@ window.attachSoundtrack=function(D,key){
  function fail(){
   stop();D.message('音乐未能播放，请轻点右上角音波重试',3400)
  }
- async function start(){
+ async function start(automatic=false){
   const id=++seq
   wanted=true
   if(document.hidden){interrupted=true;return}
@@ -1271,9 +1357,16 @@ window.attachSoundtrack=function(D,key){
     if(!ok&&id===seq)fail()
     return
    }
-   // Start in the tap handler so browsers do not need autoplay permission.
+   // The first tap also calls play() synchronously if autoplay was denied.
+   if(!custom&&packed){
+    if(track.error)clearFeed()
+    const media=recording()
+    if(!media.streaming)await media.complete
+    if(id!==seq||!wanted||interrupted)return
+   }
    cancelAnimationFrame(fade)
-   const from=track.currentTime<.1?.04:.17
+   const from=track.currentTime<.1 ? .04 : .17
+   if(track.error)track.load()
    try{track.volume=from}catch{}
    await track.play()
    if(id!==seq||!wanted||interrupted)return
@@ -1284,12 +1377,16 @@ window.attachSoundtrack=function(D,key){
     if(x<1)fade=requestAnimationFrame(ramp)
    }
    ramp()
-  }catch{if(id===seq&&!interrupted)fail()}
+  }catch{
+   if(id!==seq||interrupted)return
+   if(automatic&&!started)stop()
+   else fail()
+  }
  }
  function toggle(){if(wanted)stop();else start()}
  function replace(song){
-  stop();custom=song
-  if(hasSong())track.src=custom?custom.src:original
+  stop();clearFeed();custom=song
+  if(custom||original)track.src=custom?custom.src:original
   else track.removeAttribute('src')
   track.load();labelSong();status(false)
  }
@@ -1299,12 +1396,12 @@ window.attachSoundtrack=function(D,key){
  }
  function resume(){
   if(!interrupted||!wanted||document.hidden)return
-  interrupted=false;start()
+  interrupted=false;start(!started)
  }
  document.addEventListener('visibilitychange',()=>document.hidden?suspend():resume())
  window.addEventListener('pagehide',suspend)
  window.addEventListener('pageshow',resume)
- track.addEventListener('error',()=>{if(wanted&&hasSong()&&track.error)fail()})
+ track.addEventListener('error',()=>{if(wanted&&hasSong()&&track.error)started?fail():stop()})
  track.addEventListener('pause',()=>{
   if(wanted&&!interrupted&&track.paused&&!document.hidden)stop()
  })
@@ -1312,7 +1409,7 @@ window.attachSoundtrack=function(D,key){
  $('enter').addEventListener('duetstart',()=>{
   if(started)return
   started=true
-  if(hasSong())start()
+  if(hasSong()&&(!wanted||track.paused||track.readyState<2))start()
  })
  async function save(song,version){
   try{
@@ -1340,15 +1437,31 @@ window.attachSoundtrack=function(D,key){
   D.message('已恢复默认音乐，轻点音波即可播放')
  }
  labelSong();status(false)
+ // Try audible playback before the handwriting finishes. Don't wait on a
+ // blocked storage request, or restart the recording when the heart opens.
+ let attempted=false
+ function tryOpening(){
+  if(!openPlay||started||attempted||revision||!hasSong())return
+  attempted=true;start(true)
+ }
+ // This is only a failsafe for an unresponsive storage backend. A normal
+ // lookup (including an empty store) starts playback as soon as it settles.
+ const deadline=openPlay?setTimeout(tryOpening,2000):0
  localSong(key).then(song=>{
   if(revision||!song||typeof song.name!=='string'||typeof song.src!=='string'||!/^data:audio\/[a-z0-9.+-]+;base64,/i.test(song.src))return
+  const resumeSaved=started?wanted||!hasSong():attempted
   replace(song)
-  if(started)start()
- }).catch(()=>{})
- return {toggle,portable(html){
-  if(!custom)return html
+  if(resumeSaved)start(!started)
+ }).catch(()=>{}).then(()=>{clearTimeout(deadline);tryOpening()})
+ return {toggle,async portable(html){
+  const chosen=custom
+  if(!chosen&&!openPlay)return html
   const node=track.cloneNode(false)
-  node.dataset.label=custom.name
+  node.removeAttribute('data-open-play')
+  node.removeAttribute('data-recording')
+  node.preload='none'
+  if(chosen)node.dataset.label=chosen.name
+  else node.src=await recording().complete
   return html.replace(pristine,()=>node.outerHTML)
  }}
 }
@@ -3017,13 +3130,18 @@ function apply(){
  else if(tab===0)D.replay()
 }
 $('apply').onclick=apply
-$('download').onclick=()=>{
+$('download').onclick=async()=>{
  const data=collect()
  if(!data)return
  data.id='i6-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2)
  const fresh=story.cloneNode(false)
  fresh.textContent=JSON.stringify(data).replace(/</g,'\\u003c')
- const html=music.portable(template).replace(original,()=>fresh.outerHTML)
+ let html
+ $('download').disabled=true
+ $('download').textContent='正在打包…'
+ try{html=(await music.portable(template)).replace(original,()=>fresh.outerHTML)}
+ catch{D.message('音乐还没有下载完整，请检查网络后重试',3600);return}
+ finally{$('download').disabled=false;$('download').textContent='保存专属网页'}
  const url=URL.createObjectURL(new Blob([html],{type:'text/html;charset=utf-8'}))
  const a=document.createElement('a')
  a.href=url;a.download='我们的纪念日_'+(data.day||'i6')+'.html'
